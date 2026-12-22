@@ -1,0 +1,22 @@
+services:
+  documinto:
+    build: .
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - PORT=3000
+      - DATA_DIR=/data
+      # Optional: uncomment to override auto-detected origin URL
+      # - APP_URL=https://sign.example.com
+      # Optional: uncomment to enable real SMTP delivery alongside the built-in Outbox
+      # - SMTP_HOST=smtp.example.com
+      # - SMTP_PORT=587
+      # - SMTP_USER=
+      # - SMTP_PASS=
+      # - SMTP_FROM=Documinto <noreply@example.com>
+    volumes:
+      - documinto_data:/data
+    restart: unless-stopped
+
+volumes:
+  documinto_data:
