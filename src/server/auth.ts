@@ -35,20 +35,21 @@ export function verifyPassword(password: string, stored: string): boolean {
 
 function hashToken(rawToken: string): string {
   const { sessionSecret } = getConfig();
-  return crypto.createHmac('sha256', sessionSecret).update(rawToken).digest('hex');
+  return crypto.createHmac('sha384', sessionSecret).update(rawToken).digest('hex');
 }
 
-export function createSession(c: Context, userId: string): void {
+export async function createSession(c: Context, userId: string): Promise<void> {
   const db = getDb();
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashToken(rawToken);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
 
-  db.prepare(
+  await db.run(
     `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(crypto.randomUUID(), userId, tokenHash, expiresAt.toISOString(), now.toISOString());
+     VALUES (?, ?, ?, ?, ?)`,
+    [crypto.randomUUID(), userId, tokenHash, expiresAt.toISOString(), now.toISOString()]
+  );
 
   const isHttps =
     c.req.header('x-forwarded-proto')?.startsWith('https') || c.req.url.startsWith('https://');
@@ -62,45 +63,42 @@ export function createSession(c: Context, userId: string): void {
   });
 }
 
-export function destroySession(c: Context): void {
+export async function destroySession(c: Context): Promise<void> {
   const rawToken = getCookie(c, SESSION_COOKIE_NAME);
   if (rawToken) {
     const db = getDb();
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(rawToken));
+    await db.run('DELETE FROM sessions WHERE token_hash = ?', [hashToken(rawToken)]);
   }
   deleteCookie(c, SESSION_COOKIE_NAME, { path: '/' });
 }
 
-export function getSessionUser(c: Context): UserDto | null {
+export async function getSessionUser(c: Context): Promise<UserDto | null> {
   const rawToken = getCookie(c, SESSION_COOKIE_NAME);
   if (!rawToken) {
     return null;
   }
 
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT u.id, u.name, u.email, u.created_at, s.expires_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(hashToken(rawToken)) as
-    | {
-        id: string;
-        name: string;
-        email: string;
-        created_at: string;
-        expires_at: string;
-      }
-    | undefined;
+  const row = await db.get<{
+    id: string;
+    name: string;
+    email: string;
+    created_at: string;
+    expires_at: string;
+  }>(
+    `SELECT u.id, u.name, u.email, u.created_at, s.expires_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    [hashToken(rawToken)]
+  );
 
   if (!row) {
     return null;
   }
 
   if (new Date(row.expires_at).getTime() < Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(rawToken));
+    await db.run('DELETE FROM sessions WHERE token_hash = ?', [hashToken(rawToken)]);
     return null;
   }
 
@@ -113,7 +111,7 @@ export function getSessionUser(c: Context): UserDto | null {
 }
 
 export async function requireAuth(c: Context<AuthEnv>, next: Next): Promise<Response | void> {
-  const user = getSessionUser(c);
+  const user = await getSessionUser(c);
   if (!user) {
     return c.json({ error: 'Authentication required' }, 401);
   }

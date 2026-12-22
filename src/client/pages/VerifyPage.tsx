@@ -65,8 +65,8 @@ export function VerifyPage({ embedded = false }: { embedded?: boolean }) {
         </div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Verify a Signed PDF</h1>
         <p className="text-sm text-slate-500 mt-1">
-          Upload any Documinto-sealed PDF or enter an Envelope ID / SHA-256 fingerprint to verify
-          its integrity and RSA-2048 signature.
+          Upload any Documinto-sealed PDF or enter an Envelope ID / SHA-384 fingerprint to verify
+          its integrity and post-quantum ML-DSA-65 signature.
         </p>
       </div>
 
@@ -77,7 +77,7 @@ export function VerifyPage({ embedded = false }: { embedded?: boolean }) {
             Drop a sealed PDF here, or click to select
           </span>
           <span className="text-xs text-slate-500 mt-1">
-            We compute the SHA-256 hash and check our RSA-2048 seal record
+            We compute the SHA-384 digest and verify our NIST FIPS 204 ML-DSA-65 seal
           </span>
           <input
             type="file"
@@ -113,7 +113,7 @@ export function VerifyPage({ embedded = false }: { embedded?: boolean }) {
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Paste Envelope ID or SHA-256 hash…"
+              placeholder="Paste Envelope ID or SHA-384 hash…"
               className="w-full rounded-xl border border-slate-300 pl-9 pr-3 py-2.5 text-sm focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -153,7 +153,7 @@ export function VerifyPage({ embedded = false }: { embedded?: boolean }) {
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
                 {result.valid
-                  ? 'The SHA-256 fingerprint and RSA-2048 cryptographic seal match our immutable completion record.'
+                  ? 'The SHA-384 digest and post-quantum ML-DSA-65 cryptographic seal match our immutable completion record.'
                   : result.reason || 'Document did not match any sealed record.'}
               </p>
             </div>
@@ -161,7 +161,7 @@ export function VerifyPage({ embedded = false }: { embedded?: boolean }) {
 
           {computedHash && (
             <div className="rounded-xl bg-white/90 border border-slate-200 p-3 font-mono text-[11px] text-slate-600 break-all">
-              Uploaded File SHA-256: {computedHash}
+              Uploaded File SHA-384: {computedHash}
             </div>
           )}
 

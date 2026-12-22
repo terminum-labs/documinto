@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type {
   AuditEventDto,
@@ -58,25 +58,23 @@ export const SAMPLE_DEFINITIONS: Record<SampleTemplateKey, SampleDefinition> = {
   },
 };
 
-export function sha256Buffer(buffer: Uint8Array | Buffer): string {
-  return crypto.createHash('sha256').update(buffer).digest('hex');
+export function sha384Buffer(buffer: Uint8Array | Buffer): string {
+  return crypto.createHash('sha384').update(buffer).digest('hex');
 }
 
 export function signHash(hashHex: string): string {
-  const { signingPrivateKeyPem } = getConfig();
-  const signer = crypto.createSign('RSA-SHA256');
-  signer.update(hashHex);
-  signer.end();
-  return signer.sign(signingPrivateKeyPem, 'base64');
+  const { signingSecretKey } = getConfig();
+  const msg = new TextEncoder().encode(hashHex);
+  const sig = ml_dsa65.sign(msg, signingSecretKey);
+  return Buffer.from(sig).toString('base64');
 }
 
 export function verifyHashSignature(hashHex: string, signatureBase64: string): boolean {
   try {
-    const { signingPublicKeyPem } = getConfig();
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(hashHex);
-    verifier.end();
-    return verifier.verify(signingPublicKeyPem, signatureBase64, 'base64');
+    const { signingPublicKey } = getConfig();
+    const msg = new TextEncoder().encode(hashHex);
+    const sig = new Uint8Array(Buffer.from(signatureBase64, 'base64'));
+    return ml_dsa65.verify(sig, msg, signingPublicKey);
   } catch {
     return false;
   }
@@ -110,7 +108,7 @@ function wrapText(text: string, maxChars: number): string[] {
 
 export async function generateSamplePdf(key: SampleTemplateKey): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.create();
-  const page = pdfDoc.addPage([612, 792]); // US Letter
+  const page = pdfDoc.addPage([612, 792]);
   const { width, height } = page.getSize();
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -121,7 +119,6 @@ export async function generateSamplePdf(key: SampleTemplateKey): Promise<Uint8Ar
   const emerald = rgb(0.02, 0.59, 0.41);
   const border = rgb(0.86, 0.89, 0.93);
 
-  // Header accent bar
   page.drawRectangle({ x: 0, y: height - 8, width, height: 8, color: emerald });
 
   const contentMap: Record<
@@ -271,7 +268,6 @@ export async function generateSamplePdf(key: SampleTemplateKey): Promise<Uint8Ar
     cursorY -= 14;
   }
 
-  // Signature area frame
   const sigTop = 216;
   page.drawLine({
     start: { x: 54, y: sigTop + 18 },
@@ -295,7 +291,6 @@ export async function generateSamplePdf(key: SampleTemplateKey): Promise<Uint8Ar
     color: slate400,
   });
 
-  // Left signature lines
   const drawBlock = (startX: number) => {
     page.drawLine({ start: { x: startX, y: 132 }, end: { x: startX + 218, y: 132 }, thickness: 0.8, color: border });
     page.drawText('Signature', { x: startX, y: 121, size: 8, font: fontRegular, color: slate400 });
@@ -333,14 +328,13 @@ function parseDataUrl(dataUrl: string): { mime: string; bytes: Uint8Array } | nu
 }
 
 function sanitizePdfText(text: string): string {
-  // Standard PDF WinAnsi fonts only support Latin-1 printable characters
   return text.replace(/[^\x20-\x7E\xA0-\xFF]/g, '?');
 }
 
 export type SealPdfInput = {
   documentId: string;
   title: string;
-  originalFilePath: string;
+  originalPdfBytes: Uint8Array;
   originalHash: string;
   completedAt: string;
   recipients: RecipientDto[];
@@ -355,8 +349,7 @@ export type SealPdfOutput = {
 };
 
 export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutput> {
-  const originalBytes = fs.readFileSync(input.originalFilePath);
-  const pdfDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: true });
+  const pdfDoc = await PDFDocument.load(input.originalPdfBytes, { ignoreEncryption: true });
   const pages = pdfDoc.getPages();
 
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -366,7 +359,6 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
   const inkDark = rgb(0.06, 0.09, 0.16);
   const emerald = rgb(0.02, 0.59, 0.41);
 
-  // 1. Flatten all filled fields onto their corresponding pages
   for (const field of input.fields) {
     const pageIndex = Math.max(0, Math.min(pages.length - 1, field.page - 1));
     const page = pages[pageIndex];
@@ -375,7 +367,6 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
     const boxX = (field.x / 100) * pageW;
     const boxW = (field.width / 100) * pageW;
     const boxH = (field.height / 100) * pageH;
-    // PDF origin is bottom-left; field.y is percentage from top edge
     const boxY = pageH - ((field.y + field.height) / 100) * pageH;
 
     if ((field.type === 'SIGNATURE' || field.type === 'INITIALS') && field.signatureDataUrl) {
@@ -394,7 +385,7 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
           page.drawImage(img, { x: drawX, y: drawY, width: drawW, height: drawH });
           continue;
         } catch {
-          // Fallback to text rendering below if image decoding fails
+          // Fallback to text rendering below
         }
       }
     }
@@ -442,7 +433,6 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
     let fontSize = isSigText ? Math.min(boxH * 0.58, 22) : Math.min(boxH * 0.5, 11.5);
     fontSize = Math.max(7.5, fontSize);
 
-    // Shrink font slightly if text overflows box width
     const textWidth = font.widthOfTextAtSize(textVal, fontSize);
     if (textWidth > boxW - 6 && textWidth > 0) {
       fontSize = Math.max(6.5, fontSize * ((boxW - 6) / textWidth));
@@ -458,7 +448,7 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
     });
   }
 
-  // 2. Append official Certificate of Completion & Audit Trail page
+  // Append Certificate of Completion & Audit Trail page
   const certPage = pdfDoc.addPage([612, 792]);
   const { width: cw, height: ch } = certPage.getSize();
   const cfg = getConfig();
@@ -471,7 +461,7 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
 
   certPage.drawRectangle({ x: 0, y: ch - 10, width: cw, height: 10, color: emerald });
 
-  certPage.drawText('DOCUMINTO  |  CERTIFICATE OF COMPLETION', {
+  certPage.drawText('DOCUMINTO  |  POST-QUANTUM CERTIFICATE OF COMPLETION', {
     x: 48,
     y: ch - 46,
     size: 9,
@@ -487,12 +477,11 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
     color: slate900,
   });
 
-  // Summary box
   certPage.drawRectangle({
     x: 48,
-    y: ch - 178,
+    y: ch - 194,
     width: cw - 96,
-    height: 92,
+    height: 108,
     color: bgLight,
     borderColor: border,
     borderWidth: 1,
@@ -500,21 +489,21 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
 
   const metaRows: Array<[string, string]> = [
     ['Envelope ID', input.documentId],
-    ['Status', 'COMPLETED & CRYPTOGRAPHICALLY SEALED'],
+    ['Status', 'COMPLETED & SEALED'],
+    ['Seal Algorithm', cfg.signingAlgorithm],
     ['Completed At (UTC)', input.completedAt],
-    ['Original SHA-256', input.originalHash],
-    ['Signing Key Fingerprint', cfg.signingKeyFingerprint],
+    ['Original SHA-384', `${input.originalHash.slice(0, 56)}...`],
+    ['Key Fingerprint', cfg.signingKeyFingerprint],
   ];
 
   let metaY = ch - 102;
   for (const [label, val] of metaRows) {
     certPage.drawText(`${label}:`, { x: 60, y: metaY, size: 8, font: fontBold, color: slate600 });
-    certPage.drawText(sanitizePdfText(val), { x: 182, y: metaY, size: 8, font: fontRegular, color: slate900 });
+    certPage.drawText(sanitizePdfText(val), { x: 170, y: metaY, size: 8, font: fontRegular, color: slate900 });
     metaY -= 15;
   }
 
-  // Signers Section
-  let cursorY = ch - 206;
+  let cursorY = ch - 220;
   certPage.drawText('SIGNER SUMMARY', {
     x: 48,
     y: cursorY,
@@ -556,7 +545,6 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
       }
     );
 
-    // Draw small signature preview on the right of the signer row if available
     const sigField = input.fields.find(
       (f) => f.recipientId === r.id && f.type === 'SIGNATURE' && f.signatureDataUrl
     );
@@ -584,7 +572,6 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
     cursorY -= 52;
   }
 
-  // Audit Log Section
   cursorY -= 10;
   certPage.drawText('CHRONOLOGICAL AUDIT TRAIL', {
     x: 48,
@@ -602,7 +589,7 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
     color: border,
   });
 
-  const maxEvents = Math.min(input.auditEvents.length, 16);
+  const maxEvents = Math.min(input.auditEvents.length, 15);
   for (let i = 0; i < maxEvents; i += 1) {
     if (cursorY < 64) {
       break;
@@ -633,14 +620,13 @@ export async function sealDocumentPdf(input: SealPdfInput): Promise<SealPdfOutpu
     }
   );
 
-  // Set PDF metadata
   pdfDoc.setTitle(`${input.title} (Signed)`);
-  pdfDoc.setProducer('Documinto Electronic Signature Engine');
+  pdfDoc.setProducer('Documinto Electronic Signature Engine (ML-DSA-65)');
   pdfDoc.setCreator('Documinto');
   pdfDoc.setSubject(`Envelope ${input.documentId} — Sealed ${input.completedAt}`);
 
   const sealedPdfBytes = await pdfDoc.save();
-  const sealedHash = sha256Buffer(sealedPdfBytes);
+  const sealedHash = sha384Buffer(sealedPdfBytes);
   const sealedSignature = signHash(sealedHash);
 
   return { sealedPdfBytes, sealedHash, sealedSignature };

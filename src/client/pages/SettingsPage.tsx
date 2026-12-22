@@ -103,9 +103,16 @@ export function SettingsPage({ user, onUserUpdated }: SettingsPageProps) {
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 flex items-start gap-2.5">
             <DatabaseIcon className="h-4 w-4 text-emerald-600 mt-0.5 shrink-0" />
             <div>
-              <div className="font-semibold text-slate-800">Embedded SQLite + Local Files</div>
+              <div className="font-semibold text-slate-800">
+                Storage:{' '}
+                {sysInfo?.storageMode === 'postgresql'
+                  ? 'PostgreSQL (Cloud SQL / Stateless)'
+                  : 'Embedded SQLite (Zero-Config)'}
+              </div>
               <div className="text-slate-500 mt-0.5">
-                Zero external database or S3 bucket required.
+                {sysInfo?.storageMode === 'postgresql'
+                  ? 'Metadata, PDFs, and signing keys persisted in PostgreSQL.'
+                  : 'Zero external database required. Set DATABASE_URL to use PostgreSQL.'}
               </div>
             </div>
           </div>
@@ -129,7 +136,7 @@ export function SettingsPage({ user, onUserUpdated }: SettingsPageProps) {
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="text-xs font-semibold text-slate-700">
-                RSA-2048 Public Key (Auto-Generated)
+                Post-Quantum ML-DSA-65 Public Key (NIST FIPS 204)
               </div>
               <button
                 type="button"

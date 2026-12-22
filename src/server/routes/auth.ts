@@ -31,8 +31,8 @@ const profileSchema = z.object({
   name: z.string().trim().min(1).max(120),
 });
 
-authRoutes.get('/me', (c) => {
-  const user = getSessionUser(c);
+authRoutes.get('/me', async (c) => {
+  const user = await getSessionUser(c);
   const cfg = getConfig();
   return c.json({
     user,
@@ -57,19 +57,20 @@ authRoutes.post('/register', async (c) => {
 
   const db = getDb();
   const email = parsed.data.email.toLowerCase();
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  const existing = await db.get<{ id: string }>('SELECT id FROM users WHERE email = ?', [email]);
   if (existing) {
     return c.json({ error: 'An account with this email already exists.' }, 409);
   }
 
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `INSERT INTO users (id, name, email, password_hash, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(id, parsed.data.name, email, hashPassword(parsed.data.password), createdAt);
+     VALUES (?, ?, ?, ?, ?)`,
+    [id, parsed.data.name, email, hashPassword(parsed.data.password), createdAt]
+  );
 
-  createSession(c, id);
+  await createSession(c, id);
 
   return c.json(
     {
@@ -92,23 +93,19 @@ authRoutes.post('/login', async (c) => {
 
   const db = getDb();
   const email = parsed.data.email.toLowerCase();
-  const user = db
-    .prepare('SELECT id, name, email, password_hash, created_at FROM users WHERE email = ?')
-    .get(email) as
-    | {
-        id: string;
-        name: string;
-        email: string;
-        password_hash: string;
-        created_at: string;
-      }
-    | undefined;
+  const user = await db.get<{
+    id: string;
+    name: string;
+    email: string;
+    password_hash: string;
+    created_at: string;
+  }>('SELECT id, name, email, password_hash, created_at FROM users WHERE email = ?', [email]);
 
   if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
     return c.json({ error: 'Invalid email or password.' }, 401);
   }
 
-  createSession(c, user.id);
+  await createSession(c, user.id);
 
   return c.json({
     user: {
@@ -129,25 +126,28 @@ authRoutes.post('/demo', async (c) => {
   const db = getDb();
   const demoEmail = 'demo@documinto.local';
 
-  let user = db
-    .prepare('SELECT id, name, email, created_at FROM users WHERE email = ?')
-    .get(demoEmail) as
-    | { id: string; name: string; email: string; created_at: string }
-    | undefined;
+  let user = await db.get<{ id: string; name: string; email: string; created_at: string }>(
+    'SELECT id, name, email, created_at FROM users WHERE email = ?',
+    [demoEmail]
+  );
 
   if (!user) {
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
     const randomPass = crypto.randomBytes(24).toString('hex');
-    db.prepare(
+    await db.run(
       `INSERT INTO users (id, name, email, password_hash, created_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(id, 'Demo Workspace', demoEmail, hashPassword(randomPass), createdAt);
-    user = { id, name: 'Demo Workspace', email: demoEmail, created_at: createdAt };
+       VALUES (?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING`,
+      [id, 'Demo Workspace', demoEmail, hashPassword(randomPass), createdAt]
+    );
+    user = (await db.get<{ id: string; name: string; email: string; created_at: string }>(
+      'SELECT id, name, email, created_at FROM users WHERE email = ?',
+      [demoEmail]
+    ))!;
   }
 
   await seedDemoWorkspaceIfEmpty({ id: user.id, name: user.name, email: user.email });
-  createSession(c, user.id);
+  await createSession(c, user.id);
 
   return c.json({
     user: {
@@ -159,8 +159,8 @@ authRoutes.post('/demo', async (c) => {
   });
 });
 
-authRoutes.post('/logout', (c) => {
-  destroySession(c);
+authRoutes.post('/logout', async (c) => {
+  await destroySession(c);
   return c.json({ ok: true });
 });
 
@@ -172,7 +172,7 @@ authRoutes.patch('/profile', requireAuth, async (c) => {
   }
 
   const db = getDb();
-  db.prepare('UPDATE users SET name = ? WHERE id = ?').run(parsed.data.name, user.id);
+  await db.run('UPDATE users SET name = ? WHERE id = ?', [parsed.data.name, user.id]);
 
   return c.json({
     user: {

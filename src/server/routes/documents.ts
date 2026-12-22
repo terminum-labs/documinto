@@ -1,11 +1,9 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { RECIPIENT_COLORS, type SampleTemplateKey } from '../../shared/types.js';
 import { type AuthEnv, requireAuth } from '../auth.js';
-import { getClientIp, getConfig, resolveBaseUrl } from '../config.js';
+import { getClientIp, resolveBaseUrl } from '../config.js';
 import { getDb } from '../db.js';
 import {
   createDocumentFromPdfBytes,
@@ -15,6 +13,7 @@ import {
   getDocumentRecipients,
   listDocumentsForOwner,
   recordAuditEvent,
+  toUint8Array,
 } from '../documents-service.js';
 import { dispatchEmail } from '../mail.js';
 import { SAMPLE_DEFINITIONS } from '../pdf.js';
@@ -86,10 +85,10 @@ documentRoutes.get('/samples', (c) => {
   });
 });
 
-documentRoutes.get('/', (c) => {
+documentRoutes.get('/', async (c) => {
   const user = c.get('user');
   const isTemplate = c.req.query('template') === 'true';
-  const documents = listDocumentsForOwner(user.id, isTemplate);
+  const documents = await listDocumentsForOwner(user.id, isTemplate);
   return c.json({ documents });
 });
 
@@ -113,7 +112,6 @@ documentRoutes.post('/upload', async (c) => {
   }
 
   const rawBytes = new Uint8Array(await file.arrayBuffer());
-  // Quick magic header check for %PDF
   const header = Buffer.from(rawBytes.slice(0, 5)).toString('ascii');
   if (!header.startsWith('%PDF')) {
     return c.json({ error: 'Only valid PDF documents are supported.' }, 400);
@@ -166,9 +164,9 @@ documentRoutes.post('/sample', async (c) => {
   return c.json({ document }, 201);
 });
 
-documentRoutes.get('/:id', (c) => {
+documentRoutes.get('/:id', async (c) => {
   const user = c.get('user');
-  const doc = getDocumentDetailForOwner(c.req.param('id'), user.id);
+  const doc = await getDocumentDetailForOwner(c.req.param('id'), user.id);
   if (!doc) {
     return c.json({ error: 'Document not found.' }, 404);
   }
@@ -178,7 +176,7 @@ documentRoutes.get('/:id', (c) => {
 documentRoutes.patch('/:id', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
-  const existing = getDocumentDetailForOwner(docId, user.id);
+  const existing = await getDocumentDetailForOwner(docId, user.id);
   if (!existing) {
     return c.json({ error: 'Document not found.' }, 404);
   }
@@ -190,76 +188,62 @@ documentRoutes.patch('/:id', async (c) => {
 
   const db = getDb();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `UPDATE documents
      SET title = ?, subject = ?, message = ?, updated_at = ?
-     WHERE id = ? AND owner_id = ?`
-  ).run(
-    parsed.data.title ?? existing.title,
-    parsed.data.subject ?? existing.subject,
-    parsed.data.message ?? existing.message,
-    now,
-    docId,
-    user.id
+     WHERE id = ? AND owner_id = ?`,
+    [
+      parsed.data.title ?? existing.title,
+      parsed.data.subject ?? existing.subject,
+      parsed.data.message ?? existing.message,
+      now,
+      docId,
+      user.id,
+    ]
   );
 
-  return c.json({ document: getDocumentDetailForOwner(docId, user.id) });
+  return c.json({ document: await getDocumentDetailForOwner(docId, user.id) });
 });
 
-documentRoutes.delete('/:id', (c) => {
+documentRoutes.delete('/:id', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
   const db = getDb();
-  const row = db
-    .prepare('SELECT original_file_path, signed_file_path FROM documents WHERE id = ? AND owner_id = ?')
-    .get(docId, user.id) as
-    | { original_file_path: string; signed_file_path: string | null }
-    | undefined;
+  const row = await db.get<{ id: string }>(
+    'SELECT id FROM documents WHERE id = ? AND owner_id = ?',
+    [docId, user.id]
+  );
 
   if (!row) {
     return c.json({ error: 'Document not found.' }, 404);
   }
 
-  db.prepare('DELETE FROM documents WHERE id = ? AND owner_id = ?').run(docId, user.id);
-
-  for (const filePath of [row.original_file_path, row.signed_file_path]) {
-    if (filePath && fs.existsSync(filePath)) {
-      try {
-        fs.unlinkSync(filePath);
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
-
+  await db.run('DELETE FROM documents WHERE id = ? AND owner_id = ?', [docId, user.id]);
   return c.json({ ok: true });
 });
 
-documentRoutes.get('/:id/pdf', (c) => {
+documentRoutes.get('/:id/pdf', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
   const variant = c.req.query('variant') === 'signed' ? 'signed' : 'original';
   const download = c.req.query('download') === '1';
 
   const db = getDb();
-  const row = db
-    .prepare('SELECT title, original_file_path, signed_file_path FROM documents WHERE id = ? AND owner_id = ?')
-    .get(docId, user.id) as
-    | { title: string; original_file_path: string; signed_file_path: string | null }
-    | undefined;
+  const row = await db.get<{
+    title: string;
+    original_pdf: Uint8Array | Buffer;
+    signed_pdf: Uint8Array | Buffer | null;
+  }>('SELECT title, original_pdf, signed_pdf FROM documents WHERE id = ? AND owner_id = ?', [
+    docId,
+    user.id,
+  ]);
 
   if (!row) {
     return c.json({ error: 'Document not found.' }, 404);
   }
 
-  const targetPath =
-    variant === 'signed' && row.signed_file_path ? row.signed_file_path : row.original_file_path;
-
-  if (!fs.existsSync(targetPath)) {
-    return c.json({ error: 'PDF file missing on disk.' }, 404);
-  }
-
-  const bytes = fs.readFileSync(targetPath);
+  const rawBlob = variant === 'signed' && row.signed_pdf ? row.signed_pdf : row.original_pdf;
+  const bytes = Buffer.from(toUint8Array(rawBlob));
   const safeName = row.title.replace(/[^a-zA-Z0-9._ -]/g, '_');
   const fileName = variant === 'signed' ? `${safeName}-signed.pdf` : `${safeName}.pdf`;
 
@@ -275,7 +259,7 @@ documentRoutes.get('/:id/pdf', (c) => {
 documentRoutes.post('/:id/recipients', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
-  const doc = getDocumentDetailForOwner(docId, user.id);
+  const doc = await getDocumentDetailForOwner(docId, user.id);
   if (!doc) {
     return c.json({ error: 'Document not found.' }, 404);
   }
@@ -291,32 +275,35 @@ documentRoutes.post('/:id/recipients', async (c) => {
   const color = RECIPIENT_COLORS[doc.recipients.length % RECIPIENT_COLORS.length];
   const id = crypto.randomUUID();
   const token = crypto.randomBytes(20).toString('base64url');
+  const now = new Date().toISOString();
   const db = getDb();
 
-  db.prepare(
-    `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`
-  ).run(
-    id,
-    docId,
-    parsed.data.name,
-    parsed.data.email.toLowerCase(),
-    parsed.data.role,
-    color,
-    parsed.data.signingOrder,
-    token
+  await db.run(
+    `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
+    [
+      id,
+      docId,
+      parsed.data.name,
+      parsed.data.email.toLowerCase(),
+      parsed.data.role,
+      color,
+      parsed.data.signingOrder,
+      token,
+      now,
+    ]
   );
 
-  db.prepare('UPDATE documents SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), docId);
+  await db.run('UPDATE documents SET updated_at = ? WHERE id = ?', [now, docId]);
 
-  return c.json({ document: getDocumentDetailForOwner(docId, user.id) }, 201);
+  return c.json({ document: await getDocumentDetailForOwner(docId, user.id) }, 201);
 });
 
-documentRoutes.delete('/:id/recipients/:recipientId', (c) => {
+documentRoutes.delete('/:id/recipients/:recipientId', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
   const recipientId = c.req.param('recipientId');
-  const doc = getDocumentDetailForOwner(docId, user.id);
+  const doc = await getDocumentDetailForOwner(docId, user.id);
   if (!doc) {
     return c.json({ error: 'Document not found.' }, 404);
   }
@@ -325,16 +312,19 @@ documentRoutes.delete('/:id/recipients/:recipientId', (c) => {
   }
 
   const db = getDb();
-  db.prepare('DELETE FROM recipients WHERE id = ? AND document_id = ?').run(recipientId, docId);
-  db.prepare('UPDATE documents SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), docId);
+  await db.run('DELETE FROM recipients WHERE id = ? AND document_id = ?', [recipientId, docId]);
+  await db.run('UPDATE documents SET updated_at = ? WHERE id = ?', [
+    new Date().toISOString(),
+    docId,
+  ]);
 
-  return c.json({ document: getDocumentDetailForOwner(docId, user.id) });
+  return c.json({ document: await getDocumentDetailForOwner(docId, user.id) });
 });
 
 documentRoutes.put('/:id/fields', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
-  const doc = getDocumentDetailForOwner(docId, user.id);
+  const doc = await getDocumentDetailForOwner(docId, user.id);
   if (!doc) {
     return c.json({ error: 'Document not found.' }, 404);
   }
@@ -355,50 +345,48 @@ documentRoutes.put('/:id/fields', async (c) => {
   }
 
   const db = getDb();
-  db.exec('BEGIN');
-  try {
-    db.prepare('DELETE FROM fields WHERE document_id = ?').run(docId);
-    const insertStmt = db.prepare(
-      `INSERT INTO fields (id, document_id, recipient_id, type, page, x, y, width, height, required, label)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+  await db.transaction(async (tx) => {
+    await tx.run('DELETE FROM fields WHERE document_id = ?', [docId]);
     for (const f of parsed.data.fields) {
-      insertStmt.run(
-        f.id && f.id.length >= 8 ? f.id : crypto.randomUUID(),
-        docId,
-        f.recipientId,
-        f.type,
-        Math.min(Math.max(1, f.page), doc.pageCount),
-        f.x,
-        f.y,
-        f.width,
-        f.height,
-        f.required ? 1 : 0,
-        f.label
+      await tx.run(
+        `INSERT INTO fields (id, document_id, recipient_id, type, page, x, y, width, height, required, label)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          f.id && f.id.length >= 8 ? f.id : crypto.randomUUID(),
+          docId,
+          f.recipientId,
+          f.type,
+          Math.min(Math.max(1, f.page), doc.pageCount),
+          f.x,
+          f.y,
+          f.width,
+          f.height,
+          f.required ? 1 : 0,
+          f.label,
+        ]
       );
     }
-    db.prepare('UPDATE documents SET updated_at = ? WHERE id = ?').run(
+    await tx.run('UPDATE documents SET updated_at = ? WHERE id = ?', [
       new Date().toISOString(),
-      docId
-    );
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+      docId,
+    ]);
+  });
 
-  return c.json({ document: getDocumentDetailForOwner(docId, user.id) });
+  return c.json({ document: await getDocumentDetailForOwner(docId, user.id) });
 });
 
 documentRoutes.post('/:id/send', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
-  const doc = getDocumentDetailForOwner(docId, user.id);
+  const doc = await getDocumentDetailForOwner(docId, user.id);
   if (!doc) {
     return c.json({ error: 'Document not found.' }, 404);
   }
   if (doc.isTemplate) {
-    return c.json({ error: 'Templates cannot be sent directly. Use the template to create a document.' }, 400);
+    return c.json(
+      { error: 'Templates cannot be sent directly. Use the template to create a document.' },
+      400
+    );
   }
   if (doc.status !== 'DRAFT') {
     return c.json({ error: 'Document has already been sent.' }, 400);
@@ -419,13 +407,14 @@ documentRoutes.post('/:id/send', async (c) => {
 
   const db = getDb();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `UPDATE documents
      SET status = 'PENDING', subject = ?, message = ?, updated_at = ?
-     WHERE id = ? AND owner_id = ?`
-  ).run(subject, message, now, docId, user.id);
+     WHERE id = ? AND owner_id = ?`,
+    [subject, message, now, docId, user.id]
+  );
 
-  recordAuditEvent({
+  await recordAuditEvent({
     documentId: docId,
     actorName: user.name,
     actorEmail: user.email,
@@ -453,13 +442,13 @@ documentRoutes.post('/:id/send', async (c) => {
     });
   }
 
-  return c.json({ document: getDocumentDetailForOwner(docId, user.id) });
+  return c.json({ document: await getDocumentDetailForOwner(docId, user.id) });
 });
 
 documentRoutes.post('/:id/remind', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
-  const doc = getDocumentDetailForOwner(docId, user.id);
+  const doc = await getDocumentDetailForOwner(docId, user.id);
   if (!doc) {
     return c.json({ error: 'Document not found.' }, 404);
   }
@@ -489,7 +478,7 @@ documentRoutes.post('/:id/remind', async (c) => {
     });
   }
 
-  recordAuditEvent({
+  await recordAuditEvent({
     documentId: docId,
     actorName: user.name,
     actorEmail: user.email,
@@ -499,13 +488,13 @@ documentRoutes.post('/:id/remind', async (c) => {
     userAgent: c.req.header('user-agent') || undefined,
   });
 
-  return c.json({ document: getDocumentDetailForOwner(docId, user.id) });
+  return c.json({ document: await getDocumentDetailForOwner(docId, user.id) });
 });
 
-documentRoutes.post('/:id/void', (c) => {
+documentRoutes.post('/:id/void', async (c) => {
   const user = c.get('user');
   const docId = c.req.param('id');
-  const doc = getDocumentDetailForOwner(docId, user.id);
+  const doc = await getDocumentDetailForOwner(docId, user.id);
   if (!doc) {
     return c.json({ error: 'Document not found.' }, 404);
   }
@@ -514,12 +503,12 @@ documentRoutes.post('/:id/void', (c) => {
   }
 
   const db = getDb();
-  db.prepare(`UPDATE documents SET status = 'VOIDED', updated_at = ? WHERE id = ?`).run(
+  await db.run(`UPDATE documents SET status = 'VOIDED', updated_at = ? WHERE id = ?`, [
     new Date().toISOString(),
-    docId
-  );
+    docId,
+  ]);
 
-  recordAuditEvent({
+  await recordAuditEvent({
     documentId: docId,
     actorName: user.name,
     actorEmail: user.email,
@@ -529,78 +518,76 @@ documentRoutes.post('/:id/void', (c) => {
     userAgent: c.req.header('user-agent') || undefined,
   });
 
-  return c.json({ document: getDocumentDetailForOwner(docId, user.id) });
+  return c.json({ document: await getDocumentDetailForOwner(docId, user.id) });
 });
 
-documentRoutes.post('/:id/save-as-template', (c) => {
+documentRoutes.post('/:id/save-as-template', async (c) => {
   const user = c.get('user');
   const sourceId = c.req.param('id');
   const db = getDb();
-  const { filesDir } = getConfig();
 
-  const source = db
-    .prepare('SELECT * FROM documents WHERE id = ? AND owner_id = ?')
-    .get(sourceId, user.id) as
-    | {
-        id: string;
-        title: string;
-        subject: string;
-        message: string;
-        original_file_path: string;
-        original_hash: string;
-        page_count: number;
-      }
-    | undefined;
+  const source = await db.get<{
+    id: string;
+    title: string;
+    subject: string;
+    message: string;
+    original_pdf: Uint8Array | Buffer;
+    original_hash: string;
+    page_count: number;
+  }>(
+    'SELECT id, title, subject, message, original_pdf, original_hash, page_count FROM documents WHERE id = ? AND owner_id = ?',
+    [sourceId, user.id]
+  );
 
   if (!source) {
     return c.json({ error: 'Document not found.' }, 404);
   }
 
   const newId = crypto.randomUUID();
-  const newPath = path.join(filesDir, `${newId}-original.pdf`);
-  fs.copyFileSync(source.original_file_path, newPath);
-
   const now = new Date().toISOString();
   const directLinkToken = crypto.randomBytes(18).toString('base64url');
   const templateTitle = `${source.title} (Template)`;
 
-  db.prepare(
+  await db.run(
     `INSERT INTO documents
-      (id, owner_id, title, status, is_template, direct_link_token, subject, message, original_file_path, original_hash, page_count, created_at, updated_at)
-     VALUES (?, ?, ?, 'DRAFT', 1, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    newId,
-    user.id,
-    templateTitle,
-    directLinkToken,
-    source.subject,
-    source.message,
-    newPath,
-    source.original_hash,
-    source.page_count,
-    now,
-    now
+      (id, owner_id, title, status, is_template, direct_link_token, subject, message, original_pdf, original_hash, page_count, created_at, updated_at)
+     VALUES (?, ?, ?, 'DRAFT', 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      newId,
+      user.id,
+      templateTitle,
+      directLinkToken,
+      source.subject,
+      source.message,
+      Buffer.from(toUint8Array(source.original_pdf)),
+      source.original_hash,
+      Number(source.page_count),
+      now,
+      now,
+    ]
   );
 
-  const oldRecipients = getDocumentRecipients(sourceId);
-  const oldFields = getDocumentFields(sourceId);
+  const oldRecipients = await getDocumentRecipients(sourceId);
+  const oldFields = await getDocumentFields(sourceId);
   const recipientIdMap = new Map<string, string>();
 
   for (const r of oldRecipients) {
     const newRecId = crypto.randomUUID();
     recipientIdMap.set(r.id, newRecId);
-    db.prepare(
-      `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`
-    ).run(
-      newRecId,
-      newId,
-      r.name,
-      r.email,
-      r.role,
-      r.color,
-      r.signingOrder,
-      crypto.randomBytes(20).toString('base64url')
+    await db.run(
+      `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
+      [
+        newRecId,
+        newId,
+        r.name,
+        r.email,
+        r.role,
+        r.color,
+        r.signingOrder,
+        crypto.randomBytes(20).toString('base64url'),
+        now,
+      ]
     );
   }
 
@@ -609,25 +596,26 @@ documentRoutes.post('/:id/save-as-template', (c) => {
     if (!mappedRecId) {
       continue;
     }
-    db.prepare(
+    await db.run(
       `INSERT INTO fields (id, document_id, recipient_id, type, page, x, y, width, height, required, label)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      newId,
-      mappedRecId,
-      f.type,
-      f.page,
-      f.x,
-      f.y,
-      f.width,
-      f.height,
-      f.required ? 1 : 0,
-      f.label
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        newId,
+        mappedRecId,
+        f.type,
+        f.page,
+        f.x,
+        f.y,
+        f.width,
+        f.height,
+        f.required ? 1 : 0,
+        f.label,
+      ]
     );
   }
 
-  recordAuditEvent({
+  await recordAuditEvent({
     documentId: newId,
     actorName: user.name,
     actorEmail: user.email,
@@ -636,28 +624,26 @@ documentRoutes.post('/:id/save-as-template', (c) => {
     ipAddress: getClientIp(c),
   });
 
-  return c.json({ document: getDocumentDetailForOwner(newId, user.id) }, 201);
+  return c.json({ document: await getDocumentDetailForOwner(newId, user.id) }, 201);
 });
 
 documentRoutes.post('/:id/use-template', async (c) => {
   const user = c.get('user');
   const templateId = c.req.param('id');
   const db = getDb();
-  const { filesDir } = getConfig();
 
-  const template = db
-    .prepare('SELECT * FROM documents WHERE id = ? AND owner_id = ? AND is_template = 1')
-    .get(templateId, user.id) as
-    | {
-        id: string;
-        title: string;
-        subject: string;
-        message: string;
-        original_file_path: string;
-        original_hash: string;
-        page_count: number;
-      }
-    | undefined;
+  const template = await db.get<{
+    id: string;
+    title: string;
+    subject: string;
+    message: string;
+    original_pdf: Uint8Array | Buffer;
+    original_hash: string;
+    page_count: number;
+  }>(
+    'SELECT id, title, subject, message, original_pdf, original_hash, page_count FROM documents WHERE id = ? AND owner_id = ? AND is_template = 1',
+    [templateId, user.id]
+  );
 
   if (!template) {
     return c.json({ error: 'Template not found.' }, 404);
@@ -669,36 +655,37 @@ documentRoutes.post('/:id/use-template', async (c) => {
   }
 
   const newId = crypto.randomUUID();
-  const newPath = path.join(filesDir, `${newId}-original.pdf`);
-  fs.copyFileSync(template.original_file_path, newPath);
-
   const now = new Date().toISOString();
   const cleanBaseTitle = template.title.replace(/\s*\(Template\)$/i, '');
   const title = parsed.data.title || cleanBaseTitle;
   const shouldSend = Boolean(parsed.data.sendImmediately);
 
-  db.prepare(
+  await db.run(
     `INSERT INTO documents
-      (id, owner_id, title, status, is_template, subject, message, original_file_path, original_hash, page_count, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    newId,
-    user.id,
-    title,
-    shouldSend ? 'PENDING' : 'DRAFT',
-    `Please sign: ${title}`,
-    template.message || 'Please review and electronically sign this document.',
-    newPath,
-    template.original_hash,
-    template.page_count,
-    now,
-    now
+      (id, owner_id, title, status, is_template, subject, message, original_pdf, original_hash, page_count, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      newId,
+      user.id,
+      title,
+      shouldSend ? 'PENDING' : 'DRAFT',
+      `Please sign: ${title}`,
+      template.message || 'Please review and electronically sign this document.',
+      Buffer.from(toUint8Array(template.original_pdf)),
+      template.original_hash,
+      Number(template.page_count),
+      now,
+      now,
+    ]
   );
 
-  const templateRecipients = getDocumentRecipients(templateId);
-  const templateFields = getDocumentFields(templateId);
+  const templateRecipients = await getDocumentRecipients(templateId);
+  const templateFields = await getDocumentFields(templateId);
   const inputById = new Map(parsed.data.recipients.map((r) => [r.templateRecipientId, r]));
-  const recMap = new Map<string, { id: string; name: string; email: string; token: string; role: string }>();
+  const recMap = new Map<
+    string,
+    { id: string; name: string; email: string; token: string; role: string }
+  >();
 
   for (const tr of templateRecipients) {
     const override = inputById.get(tr.id);
@@ -707,10 +694,11 @@ documentRoutes.post('/:id/use-template', async (c) => {
     const name = override?.name || tr.name;
     const email = (override?.email || tr.email).toLowerCase();
 
-    db.prepare(
-      `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`
-    ).run(newRecId, newId, name, email, tr.role, tr.color, tr.signingOrder, token);
+    await db.run(
+      `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
+      [newRecId, newId, name, email, tr.role, tr.color, tr.signingOrder, token, now]
+    );
 
     recMap.set(tr.id, { id: newRecId, name, email, token, role: tr.role });
   }
@@ -720,25 +708,26 @@ documentRoutes.post('/:id/use-template', async (c) => {
     if (!mapped) {
       continue;
     }
-    db.prepare(
+    await db.run(
       `INSERT INTO fields (id, document_id, recipient_id, type, page, x, y, width, height, required, label)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      newId,
-      mapped.id,
-      f.type,
-      f.page,
-      f.x,
-      f.y,
-      f.width,
-      f.height,
-      f.required ? 1 : 0,
-      f.label
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        newId,
+        mapped.id,
+        f.type,
+        f.page,
+        f.x,
+        f.y,
+        f.width,
+        f.height,
+        f.required ? 1 : 0,
+        f.label,
+      ]
     );
   }
 
-  recordAuditEvent({
+  await recordAuditEvent({
     documentId: newId,
     actorName: user.name,
     actorEmail: user.email,
@@ -749,7 +738,7 @@ documentRoutes.post('/:id/use-template', async (c) => {
 
   if (shouldSend) {
     const baseUrl = resolveBaseUrl(c);
-    recordAuditEvent({
+    await recordAuditEvent({
       documentId: newId,
       actorName: user.name,
       actorEmail: user.email,
@@ -775,5 +764,5 @@ documentRoutes.post('/:id/use-template', async (c) => {
     }
   }
 
-  return c.json({ document: getDocumentDetailForOwner(newId, user.id) }, 201);
+  return c.json({ document: await getDocumentDetailForOwner(newId, user.id) }, 201);
 });

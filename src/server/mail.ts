@@ -15,9 +15,10 @@ type SendEmailParams = {
   actionLabel?: string | null;
 };
 
-let transporter: nodemailer.Transporter | null = null;
+type MailTransporter = ReturnType<typeof nodemailer.createTransport>;
+let transporter: MailTransporter | null = null;
 
-function getTransporter(): nodemailer.Transporter | null {
+function getTransporter(): MailTransporter | null {
   const { smtp } = getConfig();
   if (!smtp.enabled) {
     return null;
@@ -47,7 +48,10 @@ function buildHtmlEmail(params: SendEmailParams): string {
   const paragraphs = params.bodyText
     .split('\n')
     .filter((line) => line.trim().length > 0)
-    .map((line) => `<p style="margin:0 0 12px;color:#334155;font-size:15px;line-height:1.6;">${escapeHtml(line)}</p>`)
+    .map(
+      (line) =>
+        `<p style="margin:0 0 12px;color:#334155;font-size:15px;line-height:1.6;">${escapeHtml(line)}</p>`
+    )
     .join('');
 
   const cta = params.actionUrl
@@ -103,22 +107,23 @@ export async function dispatchEmail(params: SendEmailParams): Promise<OutboxEmai
     }
   }
 
-  db.prepare(
+  await db.run(
     `INSERT INTO outbox_emails
       (id, owner_id, document_id, to_email, to_name, subject, body_text, action_url, action_label, delivery_status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    params.ownerId,
-    params.documentId ?? null,
-    params.toEmail,
-    params.toName,
-    params.subject,
-    params.bodyText,
-    params.actionUrl ?? null,
-    params.actionLabel ?? null,
-    deliveryStatus,
-    createdAt
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      params.ownerId,
+      params.documentId ?? null,
+      params.toEmail,
+      params.toName,
+      params.subject,
+      params.bodyText,
+      params.actionUrl ?? null,
+      params.actionLabel ?? null,
+      deliveryStatus,
+      createdAt,
+    ]
   );
 
   return {

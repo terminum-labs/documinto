@@ -1,15 +1,14 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { getClientIp, getConfig, resolveBaseUrl } from '../config.js';
+import { getClientIp, resolveBaseUrl } from '../config.js';
 import { getDb } from '../db.js';
 import {
   finalizeAndSealDocument,
   getDocumentFields,
   getDocumentRecipients,
   recordAuditEvent,
+  toUint8Array,
 } from '../documents-service.js';
 import { dispatchEmail } from '../mail.js';
 
@@ -35,148 +34,152 @@ const directStartSchema = z.object({
 });
 
 type SigningLookup = {
-  recipientId: string;
-  recipientName: string;
-  recipientEmail: string;
-  recipientRole: 'SIGNER' | 'CC';
-  recipientColor: string;
-  recipientSigningOrder: number;
-  recipientStatus: 'PENDING' | 'VIEWED' | 'SIGNED' | 'DECLINED';
-  recipientSignedAt: string | null;
-  documentId: string;
-  ownerId: string;
-  ownerName: string;
-  ownerEmail: string;
+  recipient_id: string;
+  recipient_name: string;
+  recipient_email: string;
+  recipient_role: 'SIGNER' | 'CC';
+  recipient_color: string;
+  recipient_signing_order: number;
+  recipient_status: 'PENDING' | 'VIEWED' | 'SIGNED' | 'DECLINED';
+  recipient_signed_at: string | null;
+  document_id: string;
+  owner_id: string;
+  owner_name: string;
+  owner_email: string;
   title: string;
-  docStatus: 'DRAFT' | 'PENDING' | 'COMPLETED' | 'DECLINED' | 'VOIDED';
+  doc_status: 'DRAFT' | 'PENDING' | 'COMPLETED' | 'DECLINED' | 'VOIDED';
   subject: string;
   message: string;
-  pageCount: number;
-  originalFilePath: string;
-  signedFilePath: string | null;
-  sealedHash: string | null;
-  completedAt: string | null;
+  page_count: number;
+  sealed_hash: string | null;
+  completed_at: string | null;
 };
 
-function findByRecipientToken(token: string): SigningLookup | null {
+async function findByRecipientToken(token: string): Promise<SigningLookup | null> {
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT
-        r.id as recipientId,
-        r.name as recipientName,
-        r.email as recipientEmail,
-        r.role as recipientRole,
-        r.color as recipientColor,
-        r.signing_order as recipientSigningOrder,
-        r.status as recipientStatus,
-        r.signed_at as recipientSignedAt,
-        d.id as documentId,
-        d.owner_id as ownerId,
-        u.name as ownerName,
-        u.email as ownerEmail,
-        d.title as title,
-        d.status as docStatus,
-        d.subject as subject,
-        d.message as message,
-        d.page_count as pageCount,
-        d.original_file_path as originalFilePath,
-        d.signed_file_path as signedFilePath,
-        d.sealed_hash as sealedHash,
-        d.completed_at as completedAt
-       FROM recipients r
-       JOIN documents d ON d.id = r.document_id
-       JOIN users u ON u.id = d.owner_id
-       WHERE r.token = ? AND d.is_template = 0`
-    )
-    .get(token) as SigningLookup | undefined;
+  const row = await db.get<SigningLookup>(
+    `SELECT
+      r.id as recipient_id,
+      r.name as recipient_name,
+      r.email as recipient_email,
+      r.role as recipient_role,
+      r.color as recipient_color,
+      r.signing_order as recipient_signing_order,
+      r.status as recipient_status,
+      r.signed_at as recipient_signed_at,
+      d.id as document_id,
+      d.owner_id as owner_id,
+      u.name as owner_name,
+      u.email as owner_email,
+      d.title as title,
+      d.status as doc_status,
+      d.subject as subject,
+      d.message as message,
+      d.page_count as page_count,
+      d.sealed_hash as sealed_hash,
+      d.completed_at as completed_at
+     FROM recipients r
+     JOIN documents d ON d.id = r.document_id
+     JOIN users u ON u.id = d.owner_id
+     WHERE r.token = ? AND d.is_template = 0`,
+    [token]
+  );
 
   return row ?? null;
 }
 
-signingRoutes.get('/:token', (c) => {
+signingRoutes.get('/:token', async (c) => {
   const token = c.req.param('token');
-  const ctx = findByRecipientToken(token);
+  const ctx = await findByRecipientToken(token);
   if (!ctx) {
     return c.json({ error: 'Invalid or expired signing link.' }, 404);
   }
 
   const db = getDb();
-  if (ctx.recipientStatus === 'PENDING' && ctx.docStatus === 'PENDING') {
+  if (ctx.recipient_status === 'PENDING' && ctx.doc_status === 'PENDING') {
     const now = new Date().toISOString();
-    db.prepare(`UPDATE recipients SET status = 'VIEWED', viewed_at = ? WHERE id = ?`).run(
+    await db.run(`UPDATE recipients SET status = 'VIEWED', viewed_at = ? WHERE id = ?`, [
       now,
-      ctx.recipientId
-    );
-    ctx.recipientStatus = 'VIEWED';
+      ctx.recipient_id,
+    ]);
+    ctx.recipient_status = 'VIEWED';
 
-    recordAuditEvent({
-      documentId: ctx.documentId,
-      actorName: ctx.recipientName,
-      actorEmail: ctx.recipientEmail,
+    await recordAuditEvent({
+      documentId: ctx.document_id,
+      actorName: ctx.recipient_name,
+      actorEmail: ctx.recipient_email,
       action: 'DOCUMENT_VIEWED',
       ipAddress: getClientIp(c),
       userAgent: c.req.header('user-agent') || undefined,
     });
   }
 
-  const allRecipients = getDocumentRecipients(ctx.documentId);
-  const allFields = getDocumentFields(ctx.documentId);
+  const [allRecipients, allFields] = await Promise.all([
+    getDocumentRecipients(ctx.document_id),
+    getDocumentFields(ctx.document_id),
+  ]);
 
-  // Check whether an earlier signing order is still pending
   const waitingOnPreviousSigner = allRecipients.some(
     (r) =>
       r.role === 'SIGNER' &&
-      r.signingOrder < ctx.recipientSigningOrder &&
+      r.signingOrder < Number(ctx.recipient_signing_order) &&
       r.status !== 'SIGNED'
   );
 
   return c.json({
     signing: {
-      documentId: ctx.documentId,
+      documentId: ctx.document_id,
       title: ctx.title,
-      status: ctx.docStatus,
-      senderName: ctx.ownerName,
-      senderEmail: ctx.ownerEmail,
+      status: ctx.doc_status,
+      senderName: ctx.owner_name,
+      senderEmail: ctx.owner_email,
       message: ctx.message,
-      pageCount: ctx.pageCount,
-      completedAt: ctx.completedAt,
-      sealedHash: ctx.sealedHash,
+      pageCount: Number(ctx.page_count),
+      completedAt: ctx.completed_at,
+      sealedHash: ctx.sealed_hash,
       waitingOnPreviousSigner,
       recipient: {
-        id: ctx.recipientId,
-        name: ctx.recipientName,
-        email: ctx.recipientEmail,
-        role: ctx.recipientRole,
-        color: ctx.recipientColor,
-        status: ctx.recipientStatus,
-        signedAt: ctx.recipientSignedAt,
+        id: ctx.recipient_id,
+        name: ctx.recipient_name,
+        email: ctx.recipient_email,
+        role: ctx.recipient_role,
+        color: ctx.recipient_color,
+        status: ctx.recipient_status,
+        signedAt: ctx.recipient_signed_at,
       },
       fields: allFields.map((f) => ({
         ...f,
-        isMine: f.recipientId === ctx.recipientId,
+        isMine: f.recipientId === ctx.recipient_id,
       })),
     },
   });
 });
 
-signingRoutes.get('/:token/pdf', (c) => {
+signingRoutes.get('/:token/pdf', async (c) => {
   const token = c.req.param('token');
-  const ctx = findByRecipientToken(token);
-  if (!ctx) {
+  const db = getDb();
+  const row = await db.get<{
+    title: string;
+    original_pdf: Uint8Array | Buffer;
+    signed_pdf: Uint8Array | Buffer | null;
+  }>(
+    `SELECT d.title, d.original_pdf, d.signed_pdf
+     FROM recipients r
+     JOIN documents d ON d.id = r.document_id
+     WHERE r.token = ? AND d.is_template = 0`,
+    [token]
+  );
+
+  if (!row) {
     return c.json({ error: 'Invalid signing link.' }, 404);
   }
 
-  const wantSigned = c.req.query('variant') === 'signed' && ctx.signedFilePath;
+  const wantSigned = c.req.query('variant') === 'signed' && Boolean(row.signed_pdf);
   const download = c.req.query('download') === '1';
-  const filePath = wantSigned && ctx.signedFilePath ? ctx.signedFilePath : ctx.originalFilePath;
+  const rawBlob = wantSigned && row.signed_pdf ? row.signed_pdf : row.original_pdf;
+  const bytes = Buffer.from(toUint8Array(rawBlob));
 
-  if (!fs.existsSync(filePath)) {
-    return c.json({ error: 'Document file not found.' }, 404);
-  }
-
-  const bytes = fs.readFileSync(filePath);
-  const safeName = ctx.title.replace(/[^a-zA-Z0-9._ -]/g, '_');
+  const safeName = row.title.replace(/[^a-zA-Z0-9._ -]/g, '_');
   const fileName = wantSigned ? `${safeName}-signed.pdf` : `${safeName}.pdf`;
 
   return new Response(bytes, {
@@ -190,22 +193,22 @@ signingRoutes.get('/:token/pdf', (c) => {
 
 signingRoutes.post('/:token/complete', async (c) => {
   const token = c.req.param('token');
-  const ctx = findByRecipientToken(token);
+  const ctx = await findByRecipientToken(token);
   if (!ctx) {
     return c.json({ error: 'Invalid signing link.' }, 404);
   }
-  if (ctx.docStatus !== 'PENDING') {
+  if (ctx.doc_status !== 'PENDING') {
     return c.json({ error: 'This document is no longer open for signing.' }, 400);
   }
-  if (ctx.recipientStatus === 'SIGNED') {
+  if (ctx.recipient_status === 'SIGNED') {
     return c.json({ error: 'You have already signed this document.' }, 400);
   }
 
-  const allRecipients = getDocumentRecipients(ctx.documentId);
+  const allRecipients = await getDocumentRecipients(ctx.document_id);
   const waitingOnPrevious = allRecipients.some(
     (r) =>
       r.role === 'SIGNER' &&
-      r.signingOrder < ctx.recipientSigningOrder &&
+      r.signingOrder < Number(ctx.recipient_signing_order) &&
       r.status !== 'SIGNED'
   );
   if (waitingOnPrevious) {
@@ -217,12 +220,11 @@ signingRoutes.post('/:token/complete', async (c) => {
     return c.json({ error: 'Invalid signing submission.' }, 400);
   }
 
-  const myFields = getDocumentFields(ctx.documentId).filter(
-    (f) => f.recipientId === ctx.recipientId
+  const myFields = (await getDocumentFields(ctx.document_id)).filter(
+    (f) => f.recipientId === ctx.recipient_id
   );
   const submittedById = new Map(parsed.data.fields.map((f) => [f.id, f]));
 
-  // Validate all required fields for this recipient
   for (const field of myFields) {
     if (!field.required) {
       continue;
@@ -232,14 +234,23 @@ signingRoutes.post('/:token/complete', async (c) => {
     const hasSig = Boolean(sub?.signatureDataUrl && sub.signatureDataUrl.startsWith('data:image/'));
     if (field.type === 'CHECKBOX') {
       if (sub?.value !== 'true') {
-        return c.json({ error: `Required checkbox "${field.label || 'Checkbox'}" must be checked.` }, 400);
+        return c.json(
+          { error: `Required checkbox "${field.label || 'Checkbox'}" must be checked.` },
+          400
+        );
       }
     } else if (field.type === 'SIGNATURE' || field.type === 'INITIALS') {
       if (!hasSig && !hasValue) {
-        return c.json({ error: `Please complete the required ${field.type.toLowerCase()} field.` }, 400);
+        return c.json(
+          { error: `Please complete the required ${field.type.toLowerCase()} field.` },
+          400
+        );
       }
     } else if (!hasValue) {
-      return c.json({ error: `Please complete the required "${field.label || field.type}" field.` }, 400);
+      return c.json(
+        { error: `Please complete the required "${field.label || field.type}" field.` },
+        400
+      );
     }
   }
 
@@ -248,93 +259,86 @@ signingRoutes.post('/:token/complete', async (c) => {
   const ip = getClientIp(c);
   const ua = c.req.header('user-agent') || '';
 
-  db.exec('BEGIN');
-  try {
-    const updateField = db.prepare(
-      `UPDATE fields SET value = ?, signature_data_url = ?, filled_at = ?
-       WHERE id = ? AND recipient_id = ? AND document_id = ?`
-    );
+  await db.transaction(async (tx) => {
     for (const field of myFields) {
       const sub = submittedById.get(field.id);
       if (!sub) {
         continue;
       }
-      updateField.run(
-        sub.value ?? null,
-        sub.signatureDataUrl ?? null,
-        now,
-        field.id,
-        ctx.recipientId,
-        ctx.documentId
+      await tx.run(
+        `UPDATE fields SET value = ?, signature_data_url = ?, filled_at = ?
+         WHERE id = ? AND recipient_id = ? AND document_id = ?`,
+        [
+          sub.value ?? null,
+          sub.signatureDataUrl ?? null,
+          now,
+          field.id,
+          ctx.recipient_id,
+          ctx.document_id,
+        ]
       );
     }
 
-    db.prepare(
+    await tx.run(
       `UPDATE recipients
        SET status = 'SIGNED', signed_at = ?, ip_address = ?, user_agent = ?
-       WHERE id = ?`
-    ).run(now, ip, ua, ctx.recipientId);
+       WHERE id = ?`,
+      [now, ip, ua, ctx.recipient_id]
+    );
 
-    db.prepare('UPDATE documents SET updated_at = ? WHERE id = ?').run(now, ctx.documentId);
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+    await tx.run('UPDATE documents SET updated_at = ? WHERE id = ?', [now, ctx.document_id]);
+  });
 
-  recordAuditEvent({
-    documentId: ctx.documentId,
-    actorName: ctx.recipientName,
-    actorEmail: ctx.recipientEmail,
+  await recordAuditEvent({
+    documentId: ctx.document_id,
+    actorName: ctx.recipient_name,
+    actorEmail: ctx.recipient_email,
     action: 'RECIPIENT_SIGNED',
     details: `Completed ${myFields.length} field${myFields.length === 1 ? '' : 's'}`,
     ipAddress: ip,
     userAgent: ua,
   });
 
-  const updatedRecipients = getDocumentRecipients(ctx.documentId);
+  const updatedRecipients = await getDocumentRecipients(ctx.document_id);
   const remainingSigners = updatedRecipients.filter(
     (r) => r.role === 'SIGNER' && r.status !== 'SIGNED'
   );
   const baseUrl = resolveBaseUrl(c);
 
   if (remainingSigners.length === 0) {
-    // Everyone signed — flatten & cryptographically seal the PDF!
-    await finalizeAndSealDocument(ctx.documentId);
+    await finalizeAndSealDocument(ctx.document_id);
 
-    // Notify sender & all recipients
     await dispatchEmail({
-      ownerId: ctx.ownerId,
-      documentId: ctx.documentId,
-      toEmail: ctx.ownerEmail,
-      toName: ctx.ownerName,
+      ownerId: ctx.owner_id,
+      documentId: ctx.document_id,
+      toEmail: ctx.owner_email,
+      toName: ctx.owner_name,
       subject: `Completed: ${ctx.title}`,
-      bodyText: `All signers have signed "${ctx.title}". The final PDF has been cryptographically sealed with a Certificate of Completion.`,
-      actionUrl: `${baseUrl}/documents/${ctx.documentId}`,
+      bodyText: `All signers have signed "${ctx.title}". The final PDF has been sealed with a post-quantum ML-DSA-65 Certificate of Completion.`,
+      actionUrl: `${baseUrl}/documents/${ctx.document_id}`,
       actionLabel: 'View Signed Document',
     });
 
     for (const r of updatedRecipients) {
       await dispatchEmail({
-        ownerId: ctx.ownerId,
-        documentId: ctx.documentId,
+        ownerId: ctx.owner_id,
+        documentId: ctx.document_id,
         toEmail: r.email,
         toName: r.name,
         subject: `Signed Copy Ready: ${ctx.title}`,
-        bodyText: `Hi ${r.name},\n\n"${ctx.title}" has been completed by all parties. You can download your sealed copy anytime using the link below.`,
+        bodyText: `Hi ${r.name},\n\n"${ctx.title}" has been completed by all parties. Download your sealed copy anytime using the link below.`,
         actionUrl: `${baseUrl}/sign/${r.token}`,
         actionLabel: 'Download Signed Copy',
       });
     }
   } else {
-    // Notify next signing order tier if current tier just finished
     const nextMinOrder = Math.min(...remainingSigners.map((r) => r.signingOrder));
-    if (nextMinOrder > ctx.recipientSigningOrder) {
+    if (nextMinOrder > Number(ctx.recipient_signing_order)) {
       const nextTier = remainingSigners.filter((r) => r.signingOrder === nextMinOrder);
       for (const nextSigner of nextTier) {
         await dispatchEmail({
-          ownerId: ctx.ownerId,
-          documentId: ctx.documentId,
+          ownerId: ctx.owner_id,
+          documentId: ctx.document_id,
           toEmail: nextSigner.email,
           toName: nextSigner.name,
           subject: ctx.subject || `Please sign: ${ctx.title}`,
@@ -346,9 +350,11 @@ signingRoutes.post('/:token/complete', async (c) => {
     }
   }
 
-  const latestDoc = db
-    .prepare('SELECT status, sealed_hash, completed_at FROM documents WHERE id = ?')
-    .get(ctx.documentId) as { status: string; sealed_hash: string | null; completed_at: string | null };
+  const latestDoc = (await db.get<{
+    status: string;
+    sealed_hash: string | null;
+    completed_at: string | null;
+  }>('SELECT status, sealed_hash, completed_at FROM documents WHERE id = ?', [ctx.document_id]))!;
 
   return c.json({
     ok: true,
@@ -360,11 +366,11 @@ signingRoutes.post('/:token/complete', async (c) => {
 
 signingRoutes.post('/:token/decline', async (c) => {
   const token = c.req.param('token');
-  const ctx = findByRecipientToken(token);
+  const ctx = await findByRecipientToken(token);
   if (!ctx) {
     return c.json({ error: 'Invalid signing link.' }, 404);
   }
-  if (ctx.docStatus !== 'PENDING') {
+  if (ctx.doc_status !== 'PENDING') {
     return c.json({ error: 'Document is no longer pending.' }, 400);
   }
 
@@ -373,18 +379,19 @@ signingRoutes.post('/:token/decline', async (c) => {
   const now = new Date().toISOString();
   const db = getDb();
 
-  db.prepare(
-    `UPDATE recipients SET status = 'DECLINED', declined_at = ?, decline_reason = ? WHERE id = ?`
-  ).run(now, reason, ctx.recipientId);
-  db.prepare(`UPDATE documents SET status = 'DECLINED', updated_at = ? WHERE id = ?`).run(
-    now,
-    ctx.documentId
+  await db.run(
+    `UPDATE recipients SET status = 'DECLINED', declined_at = ?, decline_reason = ? WHERE id = ?`,
+    [now, reason, ctx.recipient_id]
   );
+  await db.run(`UPDATE documents SET status = 'DECLINED', updated_at = ? WHERE id = ?`, [
+    now,
+    ctx.document_id,
+  ]);
 
-  recordAuditEvent({
-    documentId: ctx.documentId,
-    actorName: ctx.recipientName,
-    actorEmail: ctx.recipientEmail,
+  await recordAuditEvent({
+    documentId: ctx.document_id,
+    actorName: ctx.recipient_name,
+    actorEmail: ctx.recipient_email,
     action: 'DOCUMENT_DECLINED',
     details: reason,
     ipAddress: getClientIp(c),
@@ -393,33 +400,35 @@ signingRoutes.post('/:token/decline', async (c) => {
 
   const baseUrl = resolveBaseUrl(c);
   await dispatchEmail({
-    ownerId: ctx.ownerId,
-    documentId: ctx.documentId,
-    toEmail: ctx.ownerEmail,
-    toName: ctx.ownerName,
+    ownerId: ctx.owner_id,
+    documentId: ctx.document_id,
+    toEmail: ctx.owner_email,
+    toName: ctx.owner_name,
     subject: `Declined: ${ctx.title}`,
-    bodyText: `${ctx.recipientName} (${ctx.recipientEmail}) declined to sign "${ctx.title}".\n\nReason: ${reason}`,
-    actionUrl: `${baseUrl}/documents/${ctx.documentId}`,
+    bodyText: `${ctx.recipient_name} (${ctx.recipient_email}) declined to sign "${ctx.title}".\n\nReason: ${reason}`,
+    actionUrl: `${baseUrl}/documents/${ctx.document_id}`,
     actionLabel: 'Inspect Envelope',
   });
 
   return c.json({ ok: true });
 });
 
-// Public direct template signing link: /api/sign/direct/:directToken
-signingRoutes.get('/direct/:directToken', (c) => {
+signingRoutes.get('/direct/:directToken', async (c) => {
   const directToken = c.req.param('directToken');
   const db = getDb();
-  const template = db
-    .prepare(
-      `SELECT d.id, d.title, d.message, d.page_count, u.name as ownerName
-       FROM documents d
-       JOIN users u ON u.id = d.owner_id
-       WHERE d.direct_link_token = ? AND d.is_template = 1`
-    )
-    .get(directToken) as
-    | { id: string; title: string; message: string; page_count: number; ownerName: string }
-    | undefined;
+  const template = await db.get<{
+    id: string;
+    title: string;
+    message: string;
+    page_count: number;
+    owner_name: string;
+  }>(
+    `SELECT d.id, d.title, d.message, d.page_count, u.name as owner_name
+     FROM documents d
+     JOIN users u ON u.id = d.owner_id
+     WHERE d.direct_link_token = ? AND d.is_template = 1`,
+    [directToken]
+  );
 
   if (!template) {
     return c.json({ error: 'Direct signing link not found.' }, 404);
@@ -430,8 +439,8 @@ signingRoutes.get('/direct/:directToken', (c) => {
       id: template.id,
       title: template.title.replace(/\s*\(Template\)$/i, ''),
       message: template.message,
-      pageCount: template.page_count,
-      ownerName: template.ownerName,
+      pageCount: Number(template.page_count),
+      ownerName: template.owner_name,
     },
   });
 });
@@ -440,89 +449,90 @@ signingRoutes.post('/direct/:directToken/start', async (c) => {
   const directToken = c.req.param('directToken');
   const parsed = directStartSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) {
-    return c.json({ error: parsed.error.issues[0]?.message || 'Valid name and email required.' }, 400);
+    return c.json(
+      { error: parsed.error.issues[0]?.message || 'Valid name and email required.' },
+      400
+    );
   }
 
   const db = getDb();
-  const { filesDir } = getConfig();
-  const template = db
-    .prepare('SELECT * FROM documents WHERE direct_link_token = ? AND is_template = 1')
-    .get(directToken) as
-    | {
-        id: string;
-        owner_id: string;
-        title: string;
-        subject: string;
-        message: string;
-        original_file_path: string;
-        original_hash: string;
-        page_count: number;
-      }
-    | undefined;
+  const template = await db.get<{
+    id: string;
+    owner_id: string;
+    title: string;
+    subject: string;
+    message: string;
+    original_pdf: Uint8Array | Buffer;
+    original_hash: string;
+    page_count: number;
+  }>(
+    'SELECT id, owner_id, title, subject, message, original_pdf, original_hash, page_count FROM documents WHERE direct_link_token = ? AND is_template = 1',
+    [directToken]
+  );
 
   if (!template) {
     return c.json({ error: 'Direct signing link not found.' }, 404);
   }
 
   const newDocId = crypto.randomUUID();
-  const newPath = path.join(filesDir, `${newDocId}-original.pdf`);
-  fs.copyFileSync(template.original_file_path, newPath);
-
   const now = new Date().toISOString();
   const cleanTitle = `${template.title.replace(/\s*\(Template\)$/i, '')} — ${parsed.data.name}`;
 
-  db.prepare(
+  await db.run(
     `INSERT INTO documents
-      (id, owner_id, title, status, is_template, subject, message, original_file_path, original_hash, page_count, created_at, updated_at)
-     VALUES (?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    newDocId,
-    template.owner_id,
-    cleanTitle,
-    template.subject || `Please sign: ${cleanTitle}`,
-    template.message || 'Please review and sign this document.',
-    newPath,
-    template.original_hash,
-    template.page_count,
-    now,
-    now
+      (id, owner_id, title, status, is_template, subject, message, original_pdf, original_hash, page_count, created_at, updated_at)
+     VALUES (?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      newDocId,
+      template.owner_id,
+      cleanTitle,
+      template.subject || `Please sign: ${cleanTitle}`,
+      template.message || 'Please review and sign this document.',
+      Buffer.from(toUint8Array(template.original_pdf)),
+      template.original_hash,
+      Number(template.page_count),
+      now,
+      now,
+    ]
   );
 
-  const templateRecipients = getDocumentRecipients(template.id);
+  const templateRecipients = await getDocumentRecipients(template.id);
   const primaryTemplateRec = templateRecipients[0];
   const newRecId = crypto.randomUUID();
   const signingToken = crypto.randomBytes(20).toString('base64url');
 
-  db.prepare(
-    `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status)
-     VALUES (?, ?, ?, ?, 'SIGNER', '#059669', 1, ?, 'PENDING')`
-  ).run(newRecId, newDocId, parsed.data.name, parsed.data.email.toLowerCase(), signingToken);
+  await db.run(
+    `INSERT INTO recipients (id, document_id, name, email, role, color, signing_order, token, status, created_at)
+     VALUES (?, ?, ?, ?, 'SIGNER', '#059669', 1, ?, 'PENDING', ?)`,
+    [newRecId, newDocId, parsed.data.name, parsed.data.email.toLowerCase(), signingToken, now]
+  );
 
-  const templateFields = getDocumentFields(template.id);
+  const templateFields = await getDocumentFields(template.id);
   const fieldsToCopy = primaryTemplateRec
     ? templateFields.filter((f) => f.recipientId === primaryTemplateRec.id)
     : templateFields;
 
   for (const f of fieldsToCopy) {
-    db.prepare(
+    await db.run(
       `INSERT INTO fields (id, document_id, recipient_id, type, page, x, y, width, height, required, label)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      newDocId,
-      newRecId,
-      f.type,
-      f.page,
-      f.x,
-      f.y,
-      f.width,
-      f.height,
-      f.required ? 1 : 0,
-      f.label
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        newDocId,
+        newRecId,
+        f.type,
+        f.page,
+        f.x,
+        f.y,
+        f.width,
+        f.height,
+        f.required ? 1 : 0,
+        f.label,
+      ]
     );
   }
 
-  recordAuditEvent({
+  await recordAuditEvent({
     documentId: newDocId,
     actorName: parsed.data.name,
     actorEmail: parsed.data.email.toLowerCase(),

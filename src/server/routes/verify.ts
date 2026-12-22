@@ -3,7 +3,7 @@ import type { VerificationResultDto } from '../../shared/types.js';
 import { getConfig } from '../config.js';
 import { getDb } from '../db.js';
 import { getDocumentRecipients } from '../documents-service.js';
-import { sha256Buffer, verifyHashSignature } from '../pdf.js';
+import { sha384Buffer, verifyHashSignature } from '../pdf.js';
 
 export const verifyRoutes = new Hono();
 
@@ -17,7 +17,9 @@ type SealedDocLookup = {
   sealed_signature: string | null;
 };
 
-function buildVerificationResult(row: SealedDocLookup | undefined): VerificationResultDto {
+async function buildVerificationResult(
+  row: SealedDocLookup | undefined
+): Promise<VerificationResultDto> {
   if (!row || !row.sealed_hash || !row.sealed_signature) {
     return {
       valid: false,
@@ -27,7 +29,7 @@ function buildVerificationResult(row: SealedDocLookup | undefined): Verification
 
   const cfg = getConfig();
   const signatureVerified = verifyHashSignature(row.sealed_hash, row.sealed_signature);
-  const recipients = getDocumentRecipients(row.id).map((r) => ({
+  const recipients = (await getDocumentRecipients(row.id)).map((r) => ({
     name: r.name,
     email: r.email,
     role: r.role,
@@ -39,7 +41,7 @@ function buildVerificationResult(row: SealedDocLookup | undefined): Verification
     valid: signatureVerified && row.status === 'COMPLETED',
     reason: signatureVerified
       ? undefined
-      : 'Cryptographic signature did not match this instance signing key.',
+      : 'Post-quantum ML-DSA-65 signature did not match this instance signing key.',
     document: {
       id: row.id,
       title: row.title,
@@ -65,48 +67,47 @@ verifyRoutes.post('/pdf', async (c) => {
   }
 
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const hash = sha256Buffer(bytes);
+  const hash = sha384Buffer(bytes);
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT id, title, status, completed_at, original_hash, sealed_hash, sealed_signature
-       FROM documents
-       WHERE sealed_hash = ?`
-    )
-    .get(hash) as SealedDocLookup | undefined;
+  const row = await db.get<SealedDocLookup>(
+    `SELECT id, title, status, completed_at, original_hash, sealed_hash, sealed_signature
+     FROM documents
+     WHERE sealed_hash = ?`,
+    [hash]
+  );
 
   return c.json({
     computedHash: hash,
-    result: buildVerificationResult(row),
+    result: await buildVerificationResult(row),
   });
 });
 
-verifyRoutes.get('/lookup', (c) => {
+verifyRoutes.get('/lookup', async (c) => {
   const q = c.req.query('q')?.trim();
   if (!q) {
-    return c.json({ error: 'Provide an Envelope ID or SHA-256 hash.' }, 400);
+    return c.json({ error: 'Provide an Envelope ID or SHA-384 hash.' }, 400);
   }
 
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT id, title, status, completed_at, original_hash, sealed_hash, sealed_signature
-       FROM documents
-       WHERE id = ? OR sealed_hash = ?`
-    )
-    .get(q, q.toLowerCase()) as SealedDocLookup | undefined;
+  const row = await db.get<SealedDocLookup>(
+    `SELECT id, title, status, completed_at, original_hash, sealed_hash, sealed_signature
+     FROM documents
+     WHERE id = ? OR sealed_hash = ?`,
+    [q, q.toLowerCase()]
+  );
 
   return c.json({
-    result: buildVerificationResult(row),
+    result: await buildVerificationResult(row),
   });
 });
 
 verifyRoutes.get('/public-key', (c) => {
   const cfg = getConfig();
   return c.json({
+    algorithm: cfg.signingAlgorithm,
     fingerprint: cfg.signingKeyFingerprint,
-    publicKeyPem: cfg.signingPublicKeyPem,
+    publicKeyPem: `-----BEGIN ML-DSA-65 PUBLIC KEY-----\n${cfg.signingPublicKeyBase64.match(/.{1,64}/g)?.join('\n') || ''}\n-----END ML-DSA-65 PUBLIC KEY-----`,
     smtpEnabled: cfg.smtp.enabled,
-    storageMode: 'local-sqlite',
+    storageMode: cfg.dbDialect === 'postgres' ? 'postgresql' : 'embedded-sqlite',
   });
 });

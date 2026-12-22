@@ -1,19 +1,21 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import type { Context } from 'hono';
+import { type DbClient, type DbDialect, initDb } from './db.js';
 
 export type AppConfig = {
   port: number;
   dataDir: string;
-  filesDir: string;
-  dbPath: string;
+  dbDialect: DbDialect;
   sessionSecret: string;
   appUrl: string | null;
   disableDemoLogin: boolean;
   disableSignup: boolean;
-  signingPrivateKeyPem: string;
-  signingPublicKeyPem: string;
+  signingAlgorithm: 'ML-DSA-65 (NIST FIPS 204)';
+  signingSecretKey: Uint8Array;
+  signingPublicKey: Uint8Array;
+  signingPublicKeyBase64: string;
   signingKeyFingerprint: string;
   smtp: {
     enabled: boolean;
@@ -28,84 +30,88 @@ export type AppConfig = {
 
 let cachedConfig: AppConfig | null = null;
 
-function ensureDir(dirPath: string): void {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
+async function getOrCreateDbSecret(
+  db: DbClient,
+  key: string,
+  generate: () => string
+): Promise<string> {
+  const existing = await db.get<{ value: string }>(
+    'SELECT value FROM app_secrets WHERE key = ?',
+    [key]
+  );
+  if (existing?.value) {
+    return existing.value;
   }
+
+  const candidate = generate();
+  const now = new Date().toISOString();
+  await db.run(
+    'INSERT INTO app_secrets (key, value, created_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING',
+    [key, candidate, now]
+  );
+
+  // Re-read so concurrent replicas on Cloud Run converge on the exact same value
+  const finalRow = await db.get<{ value: string }>(
+    'SELECT value FROM app_secrets WHERE key = ?',
+    [key]
+  );
+  return finalRow?.value || candidate;
 }
 
-function loadOrCreateSecret(dataDir: string): string {
-  const fromEnv = process.env.SESSION_SECRET?.trim();
-  if (fromEnv && fromEnv.length >= 16) {
-    return fromEnv;
-  }
-
-  const secretPath = path.join(dataDir, '.secret');
-  if (fs.existsSync(secretPath)) {
-    const existing = fs.readFileSync(secretPath, 'utf8').trim();
-    if (existing.length >= 32) {
-      return existing;
-    }
-  }
-
-  const generated = crypto.randomBytes(48).toString('hex');
-  fs.writeFileSync(secretPath, generated, { mode: 0o600 });
-  return generated;
-}
-
-function loadOrCreateSigningKeyPair(dataDir: string): {
-  privateKeyPem: string;
-  publicKeyPem: string;
+async function loadOrCreateMlDsaKeyPair(db: DbClient): Promise<{
+  secretKey: Uint8Array;
+  publicKey: Uint8Array;
+  publicKeyBase64: string;
   fingerprint: string;
-} {
-  const privPath = path.join(dataDir, '.signing-private.pem');
-  const pubPath = path.join(dataDir, '.signing-public.pem');
-
-  let privateKeyPem: string;
-  let publicKeyPem: string;
-
-  if (fs.existsSync(privPath) && fs.existsSync(pubPath)) {
-    privateKeyPem = fs.readFileSync(privPath, 'utf8');
-    publicKeyPem = fs.readFileSync(pubPath, 'utf8');
-  } else {
-    const pair = crypto.generateKeyPairSync('rsa', {
-      modulusLength: 2048,
-      publicKeyEncoding: { type: 'spki', format: 'pem' },
-      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+}> {
+  const packed = await getOrCreateDbSecret(db, 'ml_dsa65_keypair', () => {
+    const pair = ml_dsa65.keygen();
+    return JSON.stringify({
+      publicKey: Buffer.from(pair.publicKey).toString('base64'),
+      secretKey: Buffer.from(pair.secretKey).toString('base64'),
     });
-    privateKeyPem = pair.privateKey;
-    publicKeyPem = pair.publicKey;
-    fs.writeFileSync(privPath, privateKeyPem, { mode: 0o600 });
-    fs.writeFileSync(pubPath, publicKeyPem, { mode: 0o644 });
-  }
+  });
+
+  const parsed = JSON.parse(packed) as { publicKey: string; secretKey: string };
+  const publicKey = new Uint8Array(Buffer.from(parsed.publicKey, 'base64'));
+  const secretKey = new Uint8Array(Buffer.from(parsed.secretKey, 'base64'));
 
   const fingerprint = crypto
-    .createHash('sha256')
-    .update(publicKeyPem)
+    .createHash('sha384')
+    .update(publicKey)
     .digest('hex')
     .slice(0, 32)
     .toUpperCase()
     .match(/.{1,4}/g)!
     .join(':');
 
-  return { privateKeyPem, publicKeyPem, fingerprint };
+  return {
+    secretKey,
+    publicKey,
+    publicKeyBase64: parsed.publicKey,
+    fingerprint,
+  };
 }
 
-export function getConfig(): AppConfig {
+export async function initConfig(): Promise<AppConfig> {
   if (cachedConfig) {
     return cachedConfig;
   }
 
-  const port = Number(process.env.PORT || 3000);
+  const db = await initDb();
+  const port = Number(process.env.PORT || 8080);
   const dataDir = path.resolve(process.env.DATA_DIR || './data');
-  const filesDir = path.join(dataDir, 'files');
-  const dbPath = path.join(dataDir, 'documinto.sqlite');
 
-  ensureDir(dataDir);
-  ensureDir(filesDir);
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  const sessionSecret =
+    envSecret && envSecret.length >= 16
+      ? envSecret
+      : await getOrCreateDbSecret(db, 'session_secret', () =>
+          crypto.randomBytes(48).toString('hex')
+        );
 
-  const sessionSecret = loadOrCreateSecret(dataDir);
-  const { privateKeyPem, publicKeyPem, fingerprint } = loadOrCreateSigningKeyPair(dataDir);
+  const { secretKey, publicKey, publicKeyBase64, fingerprint } =
+    await loadOrCreateMlDsaKeyPair(db);
 
   const smtpHost = process.env.SMTP_HOST?.trim() || '';
   const smtpEnabled = smtpHost.length > 0;
@@ -113,14 +119,15 @@ export function getConfig(): AppConfig {
   cachedConfig = {
     port,
     dataDir,
-    filesDir,
-    dbPath,
+    dbDialect: db.dialect,
     sessionSecret,
     appUrl: process.env.APP_URL?.trim().replace(/\/+$/, '') || null,
     disableDemoLogin: process.env.DISABLE_DEMO_LOGIN === 'true',
     disableSignup: process.env.DISABLE_SIGNUP === 'true',
-    signingPrivateKeyPem: privateKeyPem,
-    signingPublicKeyPem: publicKeyPem,
+    signingAlgorithm: 'ML-DSA-65 (NIST FIPS 204)',
+    signingSecretKey: secretKey,
+    signingPublicKey: publicKey,
+    signingPublicKeyBase64: publicKeyBase64,
     signingKeyFingerprint: fingerprint,
     smtp: {
       enabled: smtpEnabled,
@@ -133,6 +140,13 @@ export function getConfig(): AppConfig {
     },
   };
 
+  return cachedConfig;
+}
+
+export function getConfig(): AppConfig {
+  if (!cachedConfig) {
+    throw new Error('Config not initialized. Call initConfig() first.');
+  }
   return cachedConfig;
 }
 

@@ -35,7 +35,6 @@ export function PdfDocumentViewer({
     loadingTask.promise
       .then((doc) => {
         if (cancelled) {
-          doc.destroy();
           return;
         }
         setPdfDoc(doc);

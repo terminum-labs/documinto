@@ -95,9 +95,9 @@ export function AuthPage({
           <ul className="space-y-3 pt-2 text-sm text-slate-300">
             {[
               'Drag-and-drop Signature, Initials, Date, Text & Checkbox fields',
-              'Embedded SQLite & auto-generated RSA-2048 sealing certificates',
+              'Auto-switches between Cloud SQL / Postgres (DATABASE_URL) or embedded SQLite',
+              'Quantum-safe ML-DSA-65 (NIST FIPS 204) sealing certificates',
               'Instant shareable signing links + built-in Outbox (SMTP optional)',
-              'Flattened PDFs with Certificate of Completion & public /verify',
             ].map((item) => (
               <li key={item} className="flex items-start gap-2.5">
                 <CheckCircle2Icon className="h-4.5 w-4.5 text-emerald-400 shrink-0 mt-0.5" />

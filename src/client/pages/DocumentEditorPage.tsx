@@ -1024,7 +1024,7 @@ export function DocumentEditorPage() {
                   </p>
                   {doc.sealedHash && (
                     <div className="rounded-lg bg-white/80 border border-emerald-200 p-2.5 font-mono text-[10px] text-slate-600 break-all">
-                      SHA-256: {doc.sealedHash}
+                      SHA-384: {doc.sealedHash}
                     </div>
                   )}
                   <div className="flex gap-2">
